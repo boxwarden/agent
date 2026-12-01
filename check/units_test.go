@@ -1,9 +1,13 @@
 package check
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/boxwarden/agent/finding"
 )
 
 func TestOwnUnits(t *testing.T) {
@@ -35,6 +39,47 @@ func TestOwnUnits(t *testing.T) {
 	// They stay out of the baseline: an update must not look like a break-in.
 	if snap := Collect(root); snap["file"]["/etc/systemd/system/boxwarden-scan.service"] != "" {
 		t.Error("own unit in the baseline")
+	}
+}
+
+func TestOwnUnitFindingsRedactValues(t *testing.T) {
+	const private = "synthetic_private_value"
+	const service = "etc/systemd/system/boxwarden-scan.service"
+	const timerLink = "etc/systemd/system/timers.target.wants/boxwarden-scan.timer"
+	for _, tt := range []struct {
+		name, line, want string
+	}{
+		{"environment", `Environment="API_TOKEN=` + private + `"`, "unexpected value for Environment"},
+		{"command", "ExecStart=/usr/local/bin/boxwarden scan --api-key " + private, "unexpected value for ExecStart"},
+		{"unknown directive", "ExecStartPre=/usr/bin/example " + private, "unexpected unit directive"},
+		{"malformed line", private, "unexpected unit directive"},
+		{"timer link", "", "unexpected target"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			if tt.line == "" {
+				path := filepath.Join(root, timerLink)
+				if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink("../"+private+".timer", path); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				write(t, root, service, "[Service]\n"+tt.line+"\n")
+			}
+			fs := ownUnitFindings(root)
+			if len(fs) != 1 || fs[0].ID != "ioc.agent-unit" || fs[0].Severity != finding.Critical || !strings.Contains(fs[0].Detail, tt.want) {
+				t.Fatal("expected one critical finding with a redacted explanation")
+			}
+			wire, err := json.Marshal(finding.Report{Findings: fs})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(wire), private) {
+				t.Error("unit data was included in the serialized report")
+			}
+		})
 	}
 }
 

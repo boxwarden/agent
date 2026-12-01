@@ -38,11 +38,12 @@ func (f Finding) Fingerprint() string {
 
 // Report is what `boxwarden scan --push` sends to POST /v1/report.
 type Report struct {
-	AgentVersion string          `json:"agent_version"`
-	Hostname     string          `json:"hostname"`
-	Checks       []string        `json:"checks"` // checks that ran successfully: only their findings may be resolved
-	Findings     []Finding       `json:"findings"`
-	Ports        json.RawMessage `json:"ports,omitempty"`
+	AgentVersion  string          `json:"agent_version"`
+	Hostname      string          `json:"hostname"`
+	Checks        []string        `json:"checks"`                   // completed checks: only their findings may be resolved
+	PartialChecks []string        `json:"partial_checks,omitempty"` // findings observed with incomplete coverage
+	Findings      []Finding       `json:"findings"`
+	Ports         json.RawMessage `json:"ports,omitempty"`
 }
 
 // Clean makes text that came from the host (file names, process names, banners) safe to print

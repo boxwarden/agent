@@ -23,8 +23,7 @@ the same address.
 
 ## Verifying a release
 
-Releases are built by GitHub Actions from a tag with signed provenance:
-
-```sh
-gh attestation verify boxwarden-linux-amd64 --repo boxwarden/agent
-```
+The [release workflow](.github/workflows/release.yml) publishes signed provenance for the checksum
+manifest. Follow the [release verification instructions](README.md#verify-and-update-a-release) to
+verify the manifest against this repository, workflow and the selected tag, then check both the
+installer and binary against the manifest before running either with privileges.

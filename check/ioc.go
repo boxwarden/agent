@@ -7,14 +7,17 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/boxwarden/agent/finding"
+	"golang.org/x/crypto/ssh"
 )
 
 // Snapshot is what "normal" looks like on a host: category -> item -> fingerprint.
@@ -22,6 +25,13 @@ import (
 type Snapshot map[string]map[string]string
 
 const BaselinePath = "/var/lib/boxwarden/baseline.json"
+
+const (
+	IOCSSHKeysIncomplete = "ioc.ssh-keys-incomplete"
+	maxSSHKeyFileBytes   = 256 << 10
+	maxSSHKeysPerFile    = 64
+	maxSSHKeysPerHost    = 256
+)
 
 // Files attackers use for persistence and privilege. /etc/systemd/system is walked separately.
 var watchedGlobs = []string{
@@ -50,9 +60,21 @@ const iocFix = "If you didn't make this change, assume compromise: isolate the s
 
 // IOC compares the host against the saved baseline and adds live indicators that need no baseline.
 func IOC() ([]finding.Finding, error) {
-	snap := Collect("/")
-	fs := append(Live("/"), suidUnusual("/", snap)...)
-	base, err := LoadBaseline(BaselinePath)
+	return ioc("/", BaselinePath)
+}
+
+func ioc(root, baselinePath string) ([]finding.Finding, error) {
+	snap, sshKeysIncomplete := CollectWithCoverage(root)
+	fs := append(Live(root), suidUnusual(root, snap)...)
+	if sshKeysIncomplete {
+		fs = append(fs, finding.Finding{
+			ID: IOCSSHKeysIncomplete, Severity: finding.Medium,
+			Title:  "SSH authorized key coverage is incomplete",
+			Detail: "The scan reads up to 256 KiB and tracks up to 64 distinct keys per authorized-keys file, with a limit of 256 keys per host.",
+			Fix:    "Review the authorized_keys and authorized_keys2 files on this host.",
+		})
+	}
+	base, err := LoadBaseline(baselinePath)
 	if errors.Is(err, os.ErrNotExist) {
 		return append(fs, finding.Finding{
 			ID: "ioc.no-baseline", Severity: finding.Medium,
@@ -118,17 +140,15 @@ func Diff(base, cur Snapshot) []finding.Finding {
 
 // Collect snapshots the host under root ("/" in production, a temp dir in tests).
 func Collect(root string) Snapshot {
+	snap, _ := CollectWithCoverage(root)
+	return snap
+}
+
+// CollectWithCoverage also reports incomplete SSH key coverage.
+func CollectWithCoverage(root string) (Snapshot, bool) {
 	s := Snapshot{"user": {}, "ssh-key": {}, "sudo-member": {}, "file": {}, "suid": {}, "port": {}}
 
-	for user, home := range collectUsers(root, s["user"]) {
-		for _, name := range []string{"authorized_keys", "authorized_keys2"} {
-			for line := range strings.SplitSeq(readFile(root, filepath.Join(home, ".ssh", name)), "\n") {
-				if fp := keyFingerprint(line); fp != "" {
-					s["ssh-key"][user+" "+fp] = filepath.Join(home, ".ssh", name)
-				}
-			}
-		}
-	}
+	sshKeysIncomplete := collectSSHKeys(root, collectUsers(root, s["user"]), s["ssh-key"])
 	collectSudoMembers(root, s["sudo-member"])
 
 	for _, g := range watchedGlobs {
@@ -173,7 +193,7 @@ func Collect(root string) Snapshot {
 			s["port"]["tcp "+sock.addr] = ""
 		}
 	}
-	return s
+	return s, sshKeysIncomplete
 }
 
 type socket struct{ addr, inode string }
@@ -313,24 +333,98 @@ func collectSudoMembers(root string, m map[string]string) {
 	}
 }
 
-// keyFingerprint matches `ssh-keygen -lf` (SHA256 of the key blob); options and comments are skipped.
+func collectSSHKeys(root string, homes, keys map[string]string) (incomplete bool) {
+	for _, user := range slices.Sorted(maps.Keys(homes)) {
+		for _, name := range []string{"authorized_keys", "authorized_keys2"} {
+			path := filepath.Join(homes[user], ".ssh", name)
+			text, truncated := readFileLimit(root, path, maxSSHKeyFileBytes)
+			if truncated {
+				incomplete = true
+				// The last line can be cut in the middle of a key or option.
+				text = text[:strings.LastIndexByte(text, '\n')+1]
+			}
+			count := 0
+			for line := range strings.SplitSeq(text, "\n") {
+				fp := keyFingerprint(line)
+				if fp == "" {
+					continue
+				}
+				id := user + " " + fp
+				previous, seen := keys[id]
+				if previous == path {
+					continue
+				}
+				if count == maxSSHKeysPerFile {
+					incomplete = true
+					break
+				}
+				if !seen && len(keys) >= maxSSHKeysPerHost {
+					return true
+				}
+				keys[id] = path
+				count++
+			}
+		}
+	}
+	return incomplete
+}
+
 func keyFingerprint(line string) string {
 	line = strings.TrimSpace(line)
-	if line == "" || strings.HasPrefix(line, "#") {
+	if line == "" || line[0] == '#' {
 		return ""
 	}
-	f := strings.Fields(line)
-	for i := 0; i+1 < len(f); i++ {
-		if !strings.HasPrefix(f[i], "ssh-") && !strings.HasPrefix(f[i], "ecdsa-") && !strings.HasPrefix(f[i], "sk-") {
-			continue
+	kind, tail := cutAuthorizedKeyField(line)
+	if !strings.HasPrefix(kind, "ssh-") && !strings.HasPrefix(kind, "sk-") && !strings.HasPrefix(kind, "ecdsa-") {
+		kind, tail = cutAuthorizedKeyField(tail) // an optional, possibly quoted options field
+	}
+	// Bound what the parser can allocate, regardless of comments or options in the file.
+	encoded, _ := cutAuthorizedKeyField(tail)
+	if encoded == "" || len(encoded) > maxSSHKeyFileBytes {
+		return ""
+	}
+	blob, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return ""
+	}
+	switch kind {
+	case "ssh-mldsa44-ed25519", "ssh-mldsa44-ed25519@openssh.com":
+		// This OpenSSH hybrid type is not recognized by the Go 1.25-compatible parser.
+		var key struct {
+			Kind string
+			Data []byte
 		}
-		if blob, err := base64.StdEncoding.DecodeString(f[i+1]); err == nil {
-			sum := sha256.Sum256(blob)
-			return "SHA256:" + base64.RawStdEncoding.EncodeToString(sum[:])
+		if ssh.Unmarshal(blob, &key) != nil || key.Kind != kind || len(key.Data) != 1312+32 {
+			return ""
+		}
+	default:
+		key, err := ssh.ParsePublicKey(blob)
+		if err != nil || key.Type() != kind {
+			return ""
 		}
 	}
-	sum := sha256.Sum256([]byte(line)) // unparseable line still counts as a key entry
-	return "line:" + hex.EncodeToString(sum[:8])
+	// Hash the original blob so valid keys in existing baselines keep the same fingerprint.
+	sum := sha256.Sum256(blob)
+	return "SHA256:" + base64.RawStdEncoding.EncodeToString(sum[:])
+}
+
+func cutAuthorizedKeyField(line string) (field, rest string) {
+	quoted := false
+	for i := 0; i < len(line); i++ {
+		switch line[i] {
+		case '\\':
+			if i+1 < len(line) && line[i+1] == '"' {
+				i++
+			}
+		case '"':
+			quoted = !quoted
+		case ' ', '\t':
+			if !quoted {
+				return line[:i], strings.TrimLeft(line[i+1:], " \t")
+			}
+		}
+	}
+	return line, ""
 }
 
 // procAddr decodes /proc/net/tcp "0100007F:0016" (little-endian 32-bit words) into "127.0.0.1:22".

@@ -1,6 +1,7 @@
 package check
 
 import (
+	"context"
 	"encoding/json"
 	"net"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/boxwarden/agent/finding"
 )
@@ -40,6 +42,16 @@ func publicIP(ip net.IP) bool {
 }
 
 var unitRe = regexp.MustCompile(`/([^/]+\.service)`)
+
+const (
+	maxPortProbes        = 128
+	portProbeConcurrency = 16
+	portProbeTimeout     = 15 * time.Second
+	incompletePortProbe  = "unidentified (probe budget exhausted)"
+)
+
+// ProbeIncomplete reports whether the scan-wide budget prevented service identification.
+func (p Port) ProbeIncomplete() bool { return p.Service == incompletePortProbe }
 
 // Inventory lists listening ports with owner and, if probe is set, a fingerprint of public ones.
 func Inventory(probe bool) []Port {
@@ -101,21 +113,39 @@ func inventory(root string, probe bool) []Port {
 	}
 
 	if probe {
-		var wg sync.WaitGroup
-		sem := make(chan struct{}, 16) // a user can open thousands of listeners
-		for i := range ports {
-			if ports[i].Public {
-				wg.Go(func() {
-					sem <- struct{}{}
-					defer func() { <-sem }()
-					// Whoever listens on the port writes this text: never trust it.
-					ports[i].Service = finding.Clean(fingerprint(dialAddr(ports[i].Addr)), 200)
-				})
-			}
-		}
-		wg.Wait()
+		ctx, cancel := context.WithTimeout(context.Background(), portProbeTimeout)
+		defer cancel()
+		probePorts(ctx, ports)
 	}
 	return ports
+}
+
+func probePorts(ctx context.Context, ports []Port) {
+	var wg sync.WaitGroup
+	slots := make(chan struct{}, portProbeConcurrency)
+	started := 0
+	// shortcut: inventory order can keep later ports unprobed, rotate the starting point if this is routine.
+	for i := range ports {
+		if !ports[i].Public {
+			continue
+		}
+		if started >= maxPortProbes || ctx.Err() != nil {
+			ports[i].Service = incompletePortProbe
+			continue
+		}
+		// Take a slot before launching a goroutine so listeners can't grow the queue.
+		select {
+		case slots <- struct{}{}:
+			started++
+			wg.Go(func() {
+				defer func() { <-slots }()
+				ports[i].Service = fingerprint(ctx, dialAddr(ports[i].Addr))
+			})
+		case <-ctx.Done():
+			ports[i].Service = incompletePortProbe
+		}
+	}
+	wg.Wait()
 }
 
 // socketOwners maps socket inode -> pid by reading /proc/<pid>/fd links ("socket:[12345]").
@@ -217,6 +247,17 @@ var adminTitles = map[string]string{
 	"ui for apache kafka": "Kafka UI", "redisinsight": "RedisInsight", "jupyter": "Jupyter (runs code)",
 	"ray dashboard": "Ray dashboard (runs code)", "mailhog": "MailHog", "mailpit": "Mailpit",
 }
+
+func adminTitle(text string) string {
+	text = strings.ToLower(text)
+	for label := range adminTitles {
+		if strings.Contains(text, label) {
+			return label
+		}
+	}
+	return ""
+}
+
 var adminImages = map[string]string{
 	"portainer": "Portainer", "portainer-ce": "Portainer", "portainer-ee": "Portainer", "phpmyadmin": "phpMyAdmin", "adminer": "Adminer", "pgadmin4": "pgAdmin",
 	"grafana": "Grafana", "dozzle": "Dozzle", "mongo-express": "Mongo Express", "kafka-ui": "Kafka UI", "redisinsight": "RedisInsight",
@@ -237,11 +278,8 @@ func classify(p Port) (id, name string, sev finding.Severity, ok bool) {
 	if r, risky := riskyPorts[p.ServicePort]; risky {
 		return r.id, r.name, r.sev, true
 	}
-	title := strings.ToLower(p.Service)
-	for k, n := range adminTitles {
-		if strings.Contains(title, k) {
-			return "admin-panel", n + " admin panel", finding.High, true
-		}
+	if label := adminTitle(p.Service); label != "" {
+		return "admin-panel", adminTitles[label] + " admin panel", finding.High, true
 	}
 	img := imageName(p.Image)
 	if n, ok := adminImages[img]; ok {

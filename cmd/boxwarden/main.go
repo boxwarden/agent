@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -9,6 +10,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"text/tabwriter"
 
 	"github.com/boxwarden/agent/check"
@@ -25,8 +27,8 @@ const usage = `usage:
   boxwarden metrics [--json] [--push]
                            CPU, memory, disks, network, busiest processes; --push sends them to the cloud
   boxwarden baseline        record current users, keys, cron, ports... as "normal"
-  boxwarden enroll [--server URL] TOKEN|-
-                           connect this server to your Boxwarden account (- reads the token from stdin)`
+  boxwarden enroll [--server URL] -
+                           connect this server to your Boxwarden account using a token from stdin`
 
 // Check names equal finding ID prefixes ("ssh.password-auth"), so the cloud knows which findings a report covers.
 var allChecks = []string{"ssh", "auth", "files", "updates", "ioc", "integrity", "docker", "tls", "exposed", "cve"}
@@ -59,14 +61,14 @@ func enroll(args []string) {
 	fl := flag.NewFlagSet("enroll", flag.ExitOnError)
 	server := fl.String("server", "https://api.boxwarden.sh", "Boxwarden API URL")
 	fl.Parse(args)
-	if fl.NArg() != 1 {
-		fmt.Fprintln(os.Stderr, "usage: boxwarden enroll [--server URL] TOKEN")
+	if fl.NArg() != 1 || fl.Arg(0) != "-" {
+		fmt.Fprintln(os.Stderr, "usage: boxwarden enroll [--server URL] - (token from stdin)")
 		os.Exit(2)
 	}
-	token := fl.Arg(0)
-	if token == "-" { // from stdin, so it never shows up in the process list
-		b, _ := io.ReadAll(io.LimitReader(os.Stdin, 4096))
-		token = strings.TrimSpace(string(b))
+	token, err := readEnrollToken(os.Stdin)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "enroll:", err)
+		os.Exit(2)
 	}
 	host, _ := os.Hostname()
 	if err := cloud.Enroll(*server, token, host); err != nil {
@@ -77,6 +79,22 @@ func enroll(args []string) {
 	if _, err := os.Stat(check.BaselinePath); os.IsNotExist(err) {
 		baseline()
 	}
+}
+
+func readEnrollToken(r io.Reader) (string, error) {
+	const maxTokenBytes = 4096
+	b, err := io.ReadAll(io.LimitReader(r, maxTokenBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("read token from stdin: %w", err)
+	}
+	if len(b) > maxTokenBytes {
+		return "", errors.New("enrollment token input is too long")
+	}
+	token := strings.TrimSpace(string(b))
+	if token == "" {
+		return "", errors.New("no enrollment token on stdin")
+	}
+	return token, nil
 }
 
 func ports(args []string) {
@@ -136,7 +154,10 @@ func metrics(args []string) {
 }
 
 func baseline() {
-	snap := check.Collect("/")
+	snap, sshKeysIncomplete := check.CollectWithCoverage("/")
+	if sshKeysIncomplete {
+		fmt.Fprintln(os.Stderr, "warning: SSH authorized key coverage is incomplete in the baseline")
+	}
 	if err := check.SaveBaseline(check.BaselinePath, snap); err != nil {
 		fmt.Fprintln(os.Stderr, "save baseline:", err, "(run as root)")
 		os.Exit(1)
@@ -167,10 +188,21 @@ func scan(args []string) {
 	}
 	selected = slices.DeleteFunc(selected, func(c string) bool { return c == "" || slices.Contains(skipped, c) })
 
-	var inventory []check.Port // probed once, shared by `exposed` and the pushed report
-	if slices.Contains(selected, "exposed") || *push {
-		inventory = check.Inventory(true)
-	}
+	inventory := sync.OnceValue(func() []check.Port {
+		ports := check.Inventory(true)
+		if slices.ContainsFunc(ports, check.Port.ProbeIncomplete) {
+			fmt.Fprintln(os.Stderr, "warning: port probe budget exhausted; some public services were not identified")
+		}
+		return ports
+	})
+	exposure := sync.OnceValues(func() ([]finding.Finding, bool) {
+		ports := inventory()
+		findings, incomplete := check.ExposedInWithCoverage(ports)
+		if incomplete {
+			fmt.Fprintln(os.Stderr, "warning: no-auth probe budget exhausted; some exposed services were not checked for anonymous access")
+		}
+		return findings, incomplete || slices.ContainsFunc(ports, check.Port.ProbeIncomplete)
+	})
 	run := map[string]func() ([]finding.Finding, error){
 		"ssh":       check.SSHD,
 		"auth":      check.Auth,
@@ -180,7 +212,7 @@ func scan(args []string) {
 		"integrity": check.Integrity,
 		"docker":    check.Docker,
 		"tls":       check.TLS,
-		"exposed":   func() ([]finding.Finding, error) { return check.ExposedIn(inventory), nil },
+		"exposed":   func() ([]finding.Finding, error) { fs, _ := exposure(); return fs, nil },
 		"cve":       check.CVE,
 	}
 
@@ -194,7 +226,19 @@ func scan(args []string) {
 			failed = true
 			continue
 		}
-		report.Checks = append(report.Checks, name)
+		partial := false
+		if name == "exposed" {
+			_, partial = exposure()
+		}
+		if name == "ioc" && slices.ContainsFunc(fs, func(f finding.Finding) bool { return f.ID == check.IOCSSHKeysIncomplete }) {
+			fmt.Fprintln(os.Stderr, "warning: SSH authorized key coverage is incomplete")
+			partial = true
+		}
+		if partial {
+			report.PartialChecks = append(report.PartialChecks, name)
+		} else {
+			report.Checks = append(report.Checks, name)
+		}
 		for _, f := range fs {
 			report.Findings = append(report.Findings, f.Cleaned())
 		}
@@ -215,7 +259,7 @@ func scan(args []string) {
 	}
 
 	if *push {
-		report.Ports, _ = json.Marshal(inventory)
+		report.Ports, _ = json.Marshal(inventory())
 		if err := cloud.Push(report); err != nil {
 			fmt.Fprintln(os.Stderr, "push:", err)
 			failed = true

@@ -1,15 +1,12 @@
 #!/bin/sh
-# Boxwarden agent installer. It is short on purpose: read it before piping it to sh.
+# Boxwarden agent installer. Verify the release before running this script.
+# See https://github.com/boxwarden/agent#install for the verification steps.
 #
-#   curl -fsSL https://github.com/boxwarden/agent/releases/latest/download/install.sh | sh -s ENROLL_TOKEN SERVER_URL   # as root; otherwise: | sudo sh -s …
-#
-# On a server that is already connected, run it without arguments to update the agent:
-#   curl -fsSL https://github.com/boxwarden/agent/releases/latest/download/install.sh | sudo sh
-# That replaces the binary and the systemd units; the connection and the baseline stay as they are.
+# Use the dashboard command to verify the release and connect with a token on stdin.
+# Run this script without arguments to update an already connected server.
 #
 # What it does:
-#   1. downloads the agent for this CPU and checks its SHA-256 against the release checksums
-#      (or takes a binary you already have: BOXWARDEN_BINARY=/path/to/boxwarden)
+#   1. takes the verified local binary from BOXWARDEN_BINARY=/path/to/boxwarden
 #   2. installs it to /usr/local/bin/boxwarden
 #   3. enrolls this server, unless it is already connected (the one-time token becomes a key in /etc/boxwarden, mode 0600)
 #      and records the baseline to /root/boxwarden-baseline.json for you to review
@@ -19,11 +16,8 @@ set -eu
 
 # Everything runs from main, so a download cut short by the network never runs half a script.
 main() {
-	TOKEN="${1:-}"
-	SERVER="${2:-}"
+	SERVER=
 	CONFIG=/etc/boxwarden/agent.json
-	REPO="${BOXWARDEN_REPO:-boxwarden/agent}"  # GitHub owner/repo with releases
-	VERSION="${BOXWARDEN_VERSION:-latest}"
 	BASELINE=/root/boxwarden-baseline.json
 
 	# Colors and the spinner only on a terminal; NO_COLOR (https://no-color.org) turns colors off.
@@ -77,42 +71,23 @@ main() {
 	note "Reads this server and sends findings out. Changes nothing, opens no ports."
 	echo
 
-	[ "$(id -u)" = 0 ] || die "Run as root: curl -fsSL https://boxwarden.sh/install.sh | sudo sh -s TOKEN SERVER_URL"
-	command -v curl >/dev/null 2>&1 || [ -n "${BOXWARDEN_BINARY:-}" ] || die "curl is required: apt install curl"
+	if [ "$#" -ne 0 ]; then
+		[ "$#" -eq 2 ] && [ "$1" = --enroll ] && [ -n "$2" ] || die "Usage: BOXWARDEN_BINARY=/path/to/boxwarden sh install.sh [--enroll SERVER_URL] (token on stdin for enrollment)."
+		SERVER="$2"
+	fi
+	[ "$(id -u)" = 0 ] || die "Run the installer from a root shell (sudo sh)."
+	[ -n "${BOXWARDEN_BINARY:-}" ] || die "Verify the release first, then set BOXWARDEN_BINARY to its local binary: https://github.com/boxwarden/agent#install"
+	[ -f "$BOXWARDEN_BINARY" ] || die "BOXWARDEN_BINARY must point to a local binary file."
 	# A second enroll would add this server to the dashboard again, without its history.
 	if [ -f "$CONFIG" ]; then
-		[ -z "$TOKEN" ] || die "This server is already connected. To update the agent, run the installer without a token. To connect it to another account, first: rm $CONFIG"
+		[ -z "$SERVER" ] || die "This server is already connected. To update the agent, run the installer without arguments. To connect it to another account, first: rm $CONFIG"
 		update=1
 	else
-		[ -n "$TOKEN" ] && [ -n "$SERVER" ] || die "Not connected yet: run it with a token, as shown in your dashboard: … | sudo sh -s TOKEN SERVER_URL"
+		[ -n "$SERVER" ] || die "Not connected yet: use the install command from your dashboard."
 		update=
 	fi
 
-	if [ -n "${BOXWARDEN_BINARY:-}" ]; then
-		cp "$BOXWARDEN_BINARY" "$tmp/boxwarden" || die "Can't read $BOXWARDEN_BINARY"
-		ok "Using $BOXWARDEN_BINARY"
-	else
-		case "$(uname -m)" in
-			x86_64) arch=amd64 ;;
-			aarch64 | arm64) arch=arm64 ;;
-			*) die "Unsupported CPU $(uname -m): Boxwarden runs on x86_64 and arm64" ;;
-		esac
-		if [ "$VERSION" = latest ]; then
-			base="https://github.com/$REPO/releases/latest/download"
-		else
-			base="https://github.com/$REPO/releases/download/$VERSION"
-		fi
-		download() {
-			curl -fsSL "$base/boxwarden-linux-$arch" -o "$tmp/boxwarden-linux-$arch" &&
-				curl -fsSL "$base/checksums.txt" -o "$tmp/checksums.txt"
-		}
-		step "Downloading boxwarden for linux/$arch" download || die "Download failed"
-		verify() { cd "$tmp" && grep " boxwarden-linux-$arch\$" checksums.txt | sha256sum -c -; }
-		step "Verifying checksum" verify || die "Checksum mismatch: the download is corrupted or tampered with. Nothing was installed."
-		mv "$tmp/boxwarden-linux-$arch" "$tmp/boxwarden"
-		ok "Downloaded and verified (SHA-256 matches the release)"
-	fi
-
+	cp -- "$BOXWARDEN_BINARY" "$tmp/boxwarden" || die "Can't read $BOXWARDEN_BINARY"
 	install -m 0755 "$tmp/boxwarden" /usr/local/bin/boxwarden
 	ok "Installed boxwarden $(/usr/local/bin/boxwarden version) to /usr/local/bin"
 
@@ -120,10 +95,10 @@ main() {
 	if [ -n "$update" ]; then
 		ok "Kept the connection to $(sed -n 's/.*"server": *"[a-z]*:\/\/\([^"/]*\).*/\1/p' "$CONFIG") and the baseline"
 	else
-		# enroll prints a fresh baseline only when there is none yet, so a reinstall keeps the old file.
-		# The token goes in on stdin, not as an argument that every user can read in the process list.
-		enroll() { printf '%s' "$TOKEN" | /usr/local/bin/boxwarden enroll --server "$SERVER" - >"$tmp/baseline.json"; }
-		step "Connecting $host to ${SERVER#*://}" enroll || die "Enrollment failed (tokens are single-use and expire: make a new one in the dashboard)"
+		# Run in the foreground so the agent inherits the installer's token input.
+		note "Connecting $host to ${SERVER#*://}"
+		/usr/local/bin/boxwarden enroll --server "$SERVER" - >"$tmp/baseline.json" 2>"$log" ||
+			die "Enrollment failed (tokens are single-use and expire: make a new one in the dashboard)"
 		ok "Enrolled $host with ${SERVER#*://}"
 		if [ -s "$tmp/baseline.json" ]; then
 			install -m 0600 "$tmp/baseline.json" "$BASELINE"
