@@ -34,11 +34,21 @@ All checks except `cve` and `integrity` work on any Linux (RHEL, AlmaLinux and R
 
 ## Install
 
-With a Boxwarden account, the dashboard gives you an install command with a one-time token. Run it in
-`sh` as a regular user with `sudo` access. Install [GitHub CLI](https://cli.github.com/) with
-`gh attestation verify` support first. The published attestation bundle can be verified without a GitHub
-login. The command verifies both release files before [install.sh](install.sh) runs with `sudo`, enrolls
-the server and sets up the systemd timers.
+On a fresh Linux server (x86_64 or arm64), have `curl`, standard Linux utilities including
+`sha256sum`, and a current [GitHub CLI](https://cli.github.com/) with `gh attestation verify`
+support. The release attestation can be verified without a GitHub login.
+
+1. Sign in to the [Boxwarden dashboard](https://app.boxwarden.sh/) and select **Add server**.
+2. Copy the single install line and paste it directly into an interactive `sh` on your server as a user with
+   `sudo` access, or from a root shell. Keep the line private. Its enrollment token works
+   once and expires after one hour. Select **New token** if it expires.
+3. Check that the server appears in the dashboard after its first report. On systemd,
+   the installer prints `First scan sent` when the initial scan succeeds. Review
+   `/root/boxwarden-baseline.json` for unexpected accounts, keys or services.
+
+The install line verifies the release attestation and checksums for both the installer and the
+binary before requesting `sudo`. It connects the server, records a baseline and configures
+systemd timers. On systems without systemd, it prints the cron entries to use.
 
 ### Verify and update a release
 
