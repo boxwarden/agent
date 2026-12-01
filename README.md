@@ -39,23 +39,32 @@ On a fresh Linux server (x86_64 or arm64), have `curl`, standard Linux utilities
 support. The release attestation can be verified without a GitHub login.
 
 1. Sign in to the [Boxwarden dashboard](https://app.boxwarden.sh/) and select **Add server**.
-2. Copy the single install line and paste it directly into an interactive `sh` on your server as a user with
-   `sudo` access, or from a root shell. Keep the line private. Its enrollment token works
+2. Copy the one-line install command and paste it into an interactive `sh` on your server as a
+   user with `sudo` access, or from a root shell. Keep the line private. Its enrollment token works
    once and expires after one hour. Select **New token** if it expires.
 3. Check that the server appears in the dashboard after its first report. On systemd,
    the installer prints `First scan sent` when the initial scan succeeds. Review
    `/root/boxwarden-baseline.json` for unexpected accounts, keys or services.
 
-The install line verifies the release attestation and checksums for both the installer and the
-binary before requesting `sudo`. It connects the server, records a baseline and configures
-systemd timers. On systems without systemd, it prints the cron entries to use.
+The installer connects the server, records a baseline and configures systemd timers. On systems
+without systemd, it prints the cron entries to use.
+
+### Update from the dashboard
+
+Open the server in the dashboard and select **Update agent**. Copy the command and paste it into
+an interactive `sh` on that server. The update keeps its connection and baseline.
+
+Both dashboard commands check the downloaded script against the SHA-256 checksum in the copied
+line before running it. The script verifies the GitHub release attestation and checksums for the
+installer and binary before requesting `sudo`.
 
 ### Verify and update a release
 
-Choose a tag from [Releases](https://github.com/boxwarden/agent/releases) that includes
-`provenance.sigstore.json` and replace `vX.Y.Z` below. Run the whole block in `sh`. It verifies the
-signed checksum manifest for the selected tag and release workflow, checks the installer and binary
-against that manifest, then installs the update. The update keeps the connection and baseline.
+To update to a specific version, choose a tag that includes `provenance.sigstore.json` from
+[Releases](https://github.com/boxwarden/agent/releases) and replace `vX.Y.Z` below. Run the whole
+block in `sh`. It verifies the signed checksum manifest for the selected tag and release workflow,
+checks the installer and binary against that manifest, then installs the update. The update keeps
+the connection and baseline.
 
 ```sh
 (
