@@ -34,9 +34,8 @@ All checks except `cve` and `integrity` work on any Linux (RHEL, AlmaLinux and R
 
 ## Install
 
-On a fresh Linux server (x86_64 or arm64), have `curl`, standard Linux utilities including
-`sha256sum`, and a current [GitHub CLI](https://cli.github.com/) with `gh attestation verify`
-support. The release attestation can be verified without a GitHub login.
+On a fresh Linux server (x86_64 or arm64), have `curl` and standard Linux utilities including
+`sha256sum` and `tar`.
 
 1. Sign in to the [Boxwarden dashboard](https://app.boxwarden.sh/) and select **Add server**.
 2. Copy the one-line install command and paste it into an interactive `sh` on your server as a
@@ -55,12 +54,14 @@ Open the server in the dashboard and select **Update agent**. Copy the command a
 an interactive `sh` on that server. The update keeps its connection and baseline.
 
 Both dashboard commands check the downloaded script against the SHA-256 checksum in the copied
-line before running it. The script verifies the GitHub release attestation and checksums for the
-installer and binary before requesting `sudo`.
+line before running it. The script reuses a compatible GitHub CLI or downloads a temporary copy
+with a pinned SHA-256 checksum. It verifies the release attestation without a GitHub login and
+checks the installer and binary before requesting `sudo`.
 
 ### Verify and update a release
 
-To update to a specific version, choose a tag that includes `provenance.sigstore.json` from
+The manual procedure requires [GitHub CLI](https://cli.github.com/) with `gh attestation verify`
+support. To update to a specific version, choose a tag that includes `provenance.sigstore.json` from
 [Releases](https://github.com/boxwarden/agent/releases) and replace `vX.Y.Z` below. Run the whole
 block in `sh`. It verifies the signed checksum manifest for the selected tag and release workflow,
 checks the installer and binary against that manifest, then installs the update. The update keeps
