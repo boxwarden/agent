@@ -2,14 +2,19 @@ package check
 
 import (
 	"bufio"
+	"context"
 	"crypto/tls"
 	"encoding/binary"
 	"io"
+	"maps"
 	"net"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/boxwarden/agent/finding"
@@ -17,12 +22,12 @@ import (
 
 // noAuth probes ask a service a harmless read-only question and report whether it answered without
 // credentials. Swapped in tests so they don't depend on local databases.
-var noAuth = map[string]func(addr string) bool{
+var noAuth = map[string]func(context.Context, string) bool{
 	"redis":         redisNoAuth,
 	"postgres":      postgresTrust,
 	"memcached":     memcachedOpen,
-	"elasticsearch": func(addr string) bool { return httpOpen(addr, "/") },
-	"couchdb":       func(addr string) bool { return httpOpen(addr, "/_all_dbs") },
+	"elasticsearch": func(ctx context.Context, addr string) bool { return httpOpen(ctx, addr, "/") },
+	"couchdb":       func(ctx context.Context, addr string) bool { return httpOpen(ctx, addr, "/_all_dbs") },
 }
 
 var noAuthWhy = map[string]string{
@@ -40,10 +45,24 @@ func Exposed() ([]finding.Finding, error) {
 
 // ExposedIn is Exposed for an inventory the caller already has, so ports are probed once per scan.
 func ExposedIn(ports []Port) []finding.Finding {
-	return exposed(ports, ufwEnabled("/"))
+	findings, _ := ExposedInWithCoverage(ports)
+	return findings
 }
 
-func exposed(ports []Port, ufw bool) []finding.Finding {
+const (
+	maxNoAuthProbes   = 32
+	noAuthConcurrency = 8
+	noAuthTimeout     = 10 * time.Second
+)
+
+// ExposedInWithCoverage returns findings and whether the no-auth probe budget left coverage incomplete.
+func ExposedInWithCoverage(ports []Port) ([]finding.Finding, bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), noAuthTimeout)
+	defer cancel()
+	return exposed(ctx, ports, ufwEnabled("/"))
+}
+
+func exposed(ctx context.Context, ports []Port, ufw bool) ([]finding.Finding, bool) {
 	// 0.0.0.0:6379 and [::]:6379 are one service: group by port.
 	byPort := map[int][]Port{}
 	for _, p := range ports {
@@ -51,9 +70,18 @@ func exposed(ports []Port, ufw bool) []finding.Finding {
 			byPort[p.Port] = append(byPort[p.Port], p)
 		}
 	}
+	if len(byPort) == 0 {
+		return nil, false
+	}
 
-	var fs []finding.Finding
-	for port, ps := range byPort {
+	var wg sync.WaitGroup
+	var incomplete atomic.Bool
+	slots := make(chan struct{}, noAuthConcurrency)
+	started := 0
+	fs := make([]finding.Finding, len(byPort))
+	// shortcut: prioritize lower ports, rotate coverage if the budget is routinely exhausted.
+	for i, port := range slices.Sorted(maps.Keys(byPort)) {
+		ps := byPort[port]
 		p := ps[0]
 		id, name, sev, _ := classify(p)
 		var addrs []string
@@ -85,15 +113,35 @@ func exposed(ports []Port, ufw bool) []finding.Finding {
 		if p.Published != "" && ufw {
 			f.Detail += " ufw is enabled, which makes this look protected when it isn't."
 		}
-		if probe := noAuth[id]; probe != nil && probe(dialAddr(p.Addr)) {
-			f.Severity = finding.Critical
-			f.Title = name + " is exposed on port " + hp + " with no password"
-			f.Detail += " It answered without credentials: anyone on the internet can read and change the data. " + noAuthWhy[id]
+		fs[i] = f
+		probe := noAuth[id]
+		if probe == nil {
+			continue
 		}
-		fs = append(fs, f)
+		if started >= maxNoAuthProbes || ctx.Err() != nil {
+			incomplete.Store(true)
+			continue
+		}
+		select {
+		case slots <- struct{}{}:
+			started++
+			wg.Go(func() {
+				defer func() { <-slots }()
+				if probe(ctx, dialAddr(p.Addr)) {
+					fs[i].Severity = finding.Critical
+					fs[i].Title += " with no password"
+					fs[i].Detail += " It answered without credentials: anyone on the internet can read and change the data. " + noAuthWhy[id]
+				} else if ctx.Err() != nil {
+					incomplete.Store(true)
+				}
+			})
+		case <-ctx.Done():
+			incomplete.Store(true)
+		}
 	}
+	wg.Wait()
 	sort.Slice(fs, func(i, j int) bool { return fs[i].Title < fs[j].Title })
-	return fs
+	return fs, incomplete.Load()
 }
 
 func ufwEnabled(root string) bool {
@@ -117,14 +165,27 @@ func dialAddr(addr string) string {
 	return net.JoinHostPort(host, port)
 }
 
+func dialNoAuth(ctx context.Context, addr string) (net.Conn, func(), error) {
+	dialer := net.Dialer{Timeout: 2 * time.Second}
+	conn, err := dialer.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return nil, nil, err
+	}
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	conn.SetDeadline(time.Now().Add(2 * time.Second))
+	return conn, func() {
+		stop()
+		conn.Close()
+	}, nil
+}
+
 // redisNoAuth sends PING (read-only) and reports whether Redis answered without a password.
-func redisNoAuth(addr string) bool {
-	conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+func redisNoAuth(ctx context.Context, addr string) bool {
+	conn, closeConn, err := dialNoAuth(ctx, addr)
 	if err != nil {
 		return false
 	}
-	defer conn.Close()
-	conn.SetDeadline(time.Now().Add(2 * time.Second))
+	defer closeConn()
 	if _, err := conn.Write([]byte("PING\r\n")); err != nil {
 		return false
 	}
@@ -133,13 +194,12 @@ func redisNoAuth(addr string) bool {
 }
 
 // postgresTrust sends a startup packet as "postgres" with no password: AuthenticationOk means trust auth.
-func postgresTrust(addr string) bool {
-	conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+func postgresTrust(ctx context.Context, addr string) bool {
+	conn, closeConn, err := dialNoAuth(ctx, addr)
 	if err != nil {
 		return false
 	}
-	defer conn.Close()
-	conn.SetDeadline(time.Now().Add(2 * time.Second))
+	defer closeConn()
 	params := "user\x00postgres\x00database\x00postgres\x00\x00"
 	msg := binary.BigEndian.AppendUint32(nil, uint32(8+len(params)))
 	msg = binary.BigEndian.AppendUint32(msg, 196608) // protocol 3.0
@@ -154,13 +214,12 @@ func postgresTrust(addr string) bool {
 	return binary.BigEndian.Uint32(resp[5:]) == 0
 }
 
-func memcachedOpen(addr string) bool {
-	conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+func memcachedOpen(ctx context.Context, addr string) bool {
+	conn, closeConn, err := dialNoAuth(ctx, addr)
 	if err != nil {
 		return false
 	}
-	defer conn.Close()
-	conn.SetDeadline(time.Now().Add(2 * time.Second))
+	defer closeConn()
 	if _, err := conn.Write([]byte("version\r\n")); err != nil {
 		return false
 	}
@@ -169,14 +228,22 @@ func memcachedOpen(addr string) bool {
 }
 
 // httpOpen: a GET answered 200 without credentials, over http or https.
-func httpOpen(addr, path string) bool {
+func httpOpen(ctx context.Context, addr, path string) bool {
 	c := http.Client{
 		Timeout:       3 * time.Second,
 		Transport:     &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}, // our own host
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
+	defer c.CloseIdleConnections()
 	for _, scheme := range []string{"http://", "https://"} {
-		if resp, err := c.Get(scheme + addr + path); err == nil {
+		if ctx.Err() != nil {
+			return false
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, scheme+addr+path, nil)
+		if err != nil {
+			continue
+		}
+		if resp, err := c.Do(req); err == nil {
 			resp.Body.Close()
 			if resp.StatusCode == http.StatusOK {
 				return true

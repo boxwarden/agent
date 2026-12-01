@@ -1,6 +1,9 @@
 package check
 
 import (
+	"context"
+	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -8,6 +11,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/boxwarden/agent/finding"
 )
 
 func TestInventory(t *testing.T) {
@@ -113,9 +119,13 @@ func TestDockerAllowlist(t *testing.T) {
 	}
 }
 
-func TestFingerprint(t *testing.T) {
-	ssh, _ := net.Listen("tcp", "127.0.0.1:0")
-	defer ssh.Close()
+func sshGreeting(t *testing.T) string {
+	t.Helper()
+	ssh, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ssh.Close() })
 	go func() {
 		for {
 			c, err := ssh.Accept()
@@ -126,7 +136,10 @@ func TestFingerprint(t *testing.T) {
 			c.Close()
 		}
 	}()
+	return ssh.Addr().String()
+}
 
+func TestFingerprint(t *testing.T) {
 	page := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Server", "nginx")
 		w.Write([]byte("<html><head><title>\n  Portainer\n</title></head></html>"))
@@ -151,14 +164,113 @@ func TestFingerprint(t *testing.T) {
 	}()
 
 	for addr, want := range map[string]string{
-		ssh.Addr().String():                        "ssh SSH-2.0-OpenSSH_9.2p1 Debian-2+deb12u3",
-		strings.TrimPrefix(tlsSrv.URL, "https://"): `https 200 "Portainer" server=nginx`,
-		strings.TrimPrefix(plain.URL, "http://"):   `http 200 "Portainer" server=nginx`,
+		sshGreeting(t): "ssh",
+		strings.TrimPrefix(tlsSrv.URL, "https://"): "https 200 portainer",
+		strings.TrimPrefix(plain.URL, "http://"):   "http 200 portainer",
 		silent.Addr().String():                     "unknown (no banner, not HTTP)",
 	} {
-		if got := fingerprint(addr); got != want {
+		if got := fingerprint(t.Context(), addr); got != want {
 			t.Errorf("%s: got %q, want %q", addr, got, want)
 		}
+	}
+}
+
+func TestPortProbeCountLimit(t *testing.T) {
+	addr := sshGreeting(t)
+	ports := make([]Port, maxPortProbes+2)
+	ports[0].Addr = addr // private listeners never consume a slot
+	for i := 1; i < len(ports); i++ {
+		ports[i] = Port{Addr: addr, Public: true}
+	}
+	probePorts(t.Context(), ports)
+	if ports[0].Service != "" || !ports[len(ports)-1].ProbeIncomplete() {
+		t.Fatal("expected private listener to be ignored and excess public listener marked incomplete")
+	}
+	for _, p := range ports[1 : len(ports)-1] {
+		if p.Service != "ssh" {
+			t.Fatalf("expected an in-budget service to be identified, got %q", p.Service)
+		}
+	}
+}
+
+func TestPortProbeDeadline(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	closed := make(chan struct{})
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		conn.Read(make([]byte, 1))
+		close(closed)
+	}()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	ports := []Port{{Addr: ln.Addr().String(), Public: true}}
+	start := time.Now()
+	probePorts(ctx, ports)
+	if !ports[0].ProbeIncomplete() || time.Since(start) >= time.Second {
+		t.Fatal("the scan-wide deadline should interrupt the greeting read")
+	}
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("the interrupted probe did not close its connection")
+	}
+}
+
+func TestHTTPProbeCancelsBodyRead(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		cancel()
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+	start := time.Now()
+	if got := httpProbe(ctx, srv.URL); got != "" || time.Since(start) >= time.Second {
+		t.Fatal("cancelling the probe must interrupt the HTTP response and discard incomplete identification")
+	}
+}
+
+func TestPortReportRedactsProbeMetadata(t *testing.T) {
+	const private = "synthetic_private_value"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			t.Errorf("unexpected request after redirect: %s", r.URL.Path)
+			return
+		}
+		w.Header().Set("Location", "/signin?token="+private)
+		w.Header().Set("Server", "test-server "+private)
+		w.WriteHeader(http.StatusFound)
+		fmt.Fprint(w, "<title>UI for Apache\nKafka — "+private+"</title>")
+	}))
+	defer srv.Close()
+	port := srv.Listener.Addr().(*net.TCPAddr).Port
+	root := t.TempDir()
+	write(t, root, "proc/net/tcp", tcpHeader+fmt.Sprintf("0: 00000000:%04X 00000000:0000 0A 0 0 0 0 0 1001\n", port))
+	defer fakeDocker(t, nil)()
+	ports := inventory(root, true)
+	if len(ports) != 1 || ports[0].Service != "http 302 ui for apache kafka" {
+		t.Fatal("expected the HTTP status and the fixed panel label")
+	}
+	if _, name, sev, ok := classify(Port{Public: true, Service: ports[0].Service}); !ok || name != "Kafka UI admin panel" || sev != finding.High {
+		t.Fatal("expected the port label to preserve exposed admin panel detection")
+	}
+	data, err := json.Marshal(ports)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), private) {
+		t.Fatal("raw response metadata was included in the port report")
 	}
 }
 

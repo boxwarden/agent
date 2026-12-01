@@ -16,26 +16,31 @@ const maxRead = 32 << 20
 // hangs the scan, /dev/zero eats memory. Reads stop at maxRead. Under a container's /proc/<pid>/root,
 // os.Root keeps symlinks in the path from escaping onto the host.
 func readFile(root, path string) string {
+	text, _ := readFileLimit(root, path, maxRead)
+	return text
+}
+
+func readFileLimit(root, path string, limit int) (text string, truncated bool) {
 	path = strings.TrimLeft(path, "/") // os.Root takes relative paths only
 	open := func(flags int) (*os.File, error) { return os.OpenFile(filepath.Join(root, path), flags, 0) }
 	if root != "/" {
 		r, err := os.OpenRoot(root)
 		if err != nil {
-			return ""
+			return "", false
 		}
 		defer r.Close()
 		// A container's files are the container's to forge: don't follow its symlinks at all
 		// (os-release, the one usually linked, is also read from usr/lib/os-release).
 		if info, err := r.Lstat(path); err != nil || info.Mode()&os.ModeSymlink != 0 {
-			return ""
+			return "", false
 		}
 		open = func(flags int) (*os.File, error) { return r.OpenFile(path, flags, 0) }
 	}
 	f := openRegular(open)
 	if f == nil {
-		return ""
+		return "", false
 	}
 	defer f.Close()
-	b, _ := io.ReadAll(io.LimitReader(f, maxRead))
-	return string(b)
+	b, err := io.ReadAll(io.LimitReader(f, int64(limit)+1))
+	return string(b[:min(len(b), limit)]), len(b) > limit || err != nil
 }

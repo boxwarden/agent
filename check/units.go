@@ -24,7 +24,7 @@ var ownUnits = func() map[string]bool {
 
 var (
 	ownExec = regexp.MustCompile(`^/usr/local/bin/boxwarden (scan|metrics)( --[a-z]+( [a-z,]+)?)*$`)
-	// Keys install.sh writes; anything else (ExecStartPre, Environment, User...) is not ours.
+	// Keys install.sh writes; anything else (ExecStartPre, User...) is not ours.
 	ownKeys = map[string]bool{
 		"Description": true, "After": true, "Wants": true, "Type": true, "ExecStart": true,
 		"ProtectSystem": true, "ProtectHome": true, "NoNewPrivileges": true, "TimeoutStartSec": true, "MemoryMax": true, "Nice": true,
@@ -42,7 +42,7 @@ func ownUnitFindings(root string) []finding.Finding {
 		why := ""
 		if dir, name := filepath.Split(path); strings.HasSuffix(dir, ".wants/") {
 			if target, err := os.Readlink(filepath.Join(root, path)); err == nil && target != "/etc/systemd/system/"+name && target != "../"+name {
-				why = "the timer link points to " + target
+				why = "the timer link points to an unexpected target"
 			}
 		} else {
 			why = unitProblem(readFile(root, path))
@@ -52,13 +52,14 @@ func ownUnitFindings(root string) []finding.Finding {
 				ID: "ioc.agent-unit", Severity: finding.Critical,
 				Title:  "Boxwarden's own unit was modified: " + path,
 				Detail: "It runs as root on a timer, which makes it a good place to hide a command. Found: " + why + ".",
-				Fix:    "cat " + path + "   # if you didn't edit it, assume compromise; to restore the unit: curl -fsSL https://github.com/boxwarden/agent/releases/latest/download/install.sh | sudo sh",
+				Fix:    "cat " + path + "   # if you didn't edit it, assume compromise; verify the release and rerun the installer: https://github.com/boxwarden/agent#install",
 			})
 		}
 	}
 	return fs
 }
 
+// unitProblem returns fixed diagnostics because finding details leave the host.
 func unitProblem(unit string) string {
 	for line := range strings.SplitSeq(unit, "\n") {
 		line = strings.TrimSpace(line)
@@ -68,11 +69,9 @@ func unitProblem(unit string) string {
 		k, v, _ := strings.Cut(line, "=")
 		switch {
 		case !ownKeys[k]:
-			return k + "="
-		case k == "Environment" && v != ownEnv:
-			return "Environment=" + v
-		case k == "ExecStart" && !ownExec.MatchString(v):
-			return "ExecStart=" + v
+			return "an unexpected unit directive"
+		case k == "Environment" && v != ownEnv, k == "ExecStart" && !ownExec.MatchString(v):
+			return "an unexpected value for " + k
 		}
 	}
 	return ""

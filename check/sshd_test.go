@@ -55,7 +55,8 @@ func TestRootHasKeys(t *testing.T) {
 	if rootHasKeys(root) {
 		t.Error("comment is not a key")
 	}
-	write(t, root, "root/.ssh/authorized_keys", "ssh-ed25519 aGVsbG8= me@mac\n")
+	key, _ := testAuthorizedKey(t, 0)
+	write(t, root, "root/.ssh/authorized_keys", key)
 	if !rootHasKeys(root) {
 		t.Error("key not detected")
 	}

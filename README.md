@@ -34,30 +34,50 @@ All checks except `cve` and `integrity` work on any Linux (RHEL, AlmaLinux and R
 
 ## Install
 
-With a Boxwarden account, the dashboard gives you a one-line install with a one-time token.
-[install.sh](install.sh) is short: read it first. It checks the binary's SHA-256, enrolls the server
-and adds systemd timers (every check every 15 minutes, cve daily, resource metrics every minute) that run with a read-only filesystem.
+With a Boxwarden account, the dashboard gives you an install command with a one-time token. Run it in
+`sh` as a regular user with `sudo` access. Install [GitHub CLI](https://cli.github.com/) with
+`gh attestation verify` support first. The published attestation bundle can be verified without a GitHub
+login. The command verifies both release files before [install.sh](install.sh) runs with `sudo`, enrolls
+the server and sets up the systemd timers.
+
+### Verify and update a release
+
+Choose a tag from [Releases](https://github.com/boxwarden/agent/releases) that includes
+`provenance.sigstore.json` and replace `vX.Y.Z` below. Run the whole block in `sh`. It verifies the
+signed checksum manifest for the selected tag and release workflow, checks the installer and binary
+against that manifest, then installs the update. The update keeps the connection and baseline.
 
 ```sh
-curl -fsSL https://github.com/boxwarden/agent/releases/latest/download/install.sh | sudo sh -s ENROLL_TOKEN https://api.boxwarden.sh
+(
+  tag=vX.Y.Z
+  case "$(uname -m)" in
+    x86_64) binary=boxwarden-linux-amd64 ;;
+    aarch64 | arm64) binary=boxwarden-linux-arm64 ;;
+    *) echo "Unsupported architecture" >&2; exit 1 ;;
+  esac
+  tmp=$(mktemp -d) || exit 1
+  trap 'rm -rf "$tmp"' EXIT
+  cd "$tmp" || exit 1
+  base="https://github.com/boxwarden/agent/releases/download/$tag"
+  for asset in checksums.txt provenance.sigstore.json install.sh "$binary"; do
+    curl -q -fsSL --proto '=https' --proto-redir '=https' -o "$asset" -- "$base/$asset" || exit 1
+  done
+  gh attestation verify checksums.txt --bundle provenance.sigstore.json \
+    --hostname github.com --repo boxwarden/agent \
+    --signer-workflow github.com/boxwarden/agent/.github/workflows/release.yml \
+    --source-ref "refs/tags/$tag" --deny-self-hosted-runners || exit 1
+  for asset in install.sh "$binary"; do
+    hash=$(awk -v asset="$asset" '$2 == asset && NF == 2 { print $1 }' checksums.txt) || exit 1
+    case "$hash" in *[!0123456789abcdef]*) hash= ;; esac
+    [ "${#hash}" -eq 64 ] || { printf 'Missing or invalid checksum for %s\n' "$asset" >&2; exit 1; }
+    printf '%s  %s\n' "$hash" "$asset" | sha256sum -c - || exit 1
+  done
+  sudo env BOXWARDEN_BINARY="$tmp/$binary" sh "$tmp/install.sh"
+)
 ```
 
-To update the agent on a server that is already connected, run the installer without a token.
-It replaces the binary and the systemd units and keeps the connection and the baseline:
-
-```sh
-curl -fsSL https://github.com/boxwarden/agent/releases/latest/download/install.sh | sudo sh
-```
-
-Releases are built by [GitHub Actions](.github/workflows/release.yml) from the tag, with no build cache,
-and carry signed build provenance. To check that a binary came from this repo's workflow:
-
-```sh
-gh attestation verify boxwarden-linux-amd64 --repo boxwarden/agent
-```
-
-Standalone, no account: download `boxwarden-linux-amd64` from [Releases](https://github.com/boxwarden/agent/releases)
-or build from source (Go 1.25+):
+For standalone use, replace the final `sudo env …` line in that block with
+`sudo install -m 0755 "$binary" /usr/local/bin/boxwarden`. You can also build from source (Go 1.25+):
 
 ```sh
 GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o boxwarden ./cmd/boxwarden
@@ -79,14 +99,25 @@ sudo boxwarden scan --push  # send the report to Boxwarden cloud (after `boxward
 
 ```
 ADDRESS        OWNER                                               SERVICE                        RISK
-0.0.0.0:22     sshd (ssh.service)                                  ssh SSH-2.0-OpenSSH_9.2p1
-0.0.0.0:9443   swarm portainer_portainer [portainer/portainer-ce]  https 200 "Portainer"          high: Portainer admin panel
+0.0.0.0:22     sshd (ssh.service)                                  ssh
+0.0.0.0:9443   swarm portainer_portainer [portainer/portainer-ce]  https 200 portainer            high: Portainer admin panel
 0.0.0.0:55432  docker app-db-1 [postgres:16]                       unknown (no banner, not HTTP)  high: PostgreSQL
 ```
 
 To identify a port the agent finds the owning process, asks the Docker API which container or Swarm
 service publishes it (`GET` only, on an allowlist), and for public ports reads the greeting banner or
-makes one `GET /` to the port on localhost. It never sends anything that changes state.
+makes one `GET /` to the port on localhost. Probe results contain protocol labels, HTTP status codes
+and recognized panel labels. It never sends anything that changes state.
+
+Active service identification tries at most 128 public listeners, 16 at a time, with a shared
+15-second deadline. Anonymous-access confirmation tries up to 32 risky ports, 8 at a time,
+with a separate shared 10-second deadline. The port list labels incomplete identifications.
+If either budget is exhausted, the agent marks the exposure check as partial and still reports
+findings identified by port or container image, confirmed anonymous access and other checks.
+
+The IOC check reads up to 256 KiB and tracks up to 64 distinct keys per authorized-keys file,
+with a limit of 256 key entries per host. If coverage is incomplete, the agent marks IOC as
+partial and still sends the findings it collected and results from the other checks.
 
 **Review the baseline output.** If the server is already compromised, the backdoor is now part of
 "normal". Any user, key, cron job, unit or port you don't recognize is a red flag.
