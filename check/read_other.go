@@ -7,15 +7,20 @@ import (
 	"syscall"
 )
 
-// openRegular without O_PATH: check, then open. Racy, but the agent only runs on Linux; this is for tests.
-func openRegular(open func(flags int) (*os.File, error)) *os.File {
+// openRegularStatus without O_PATH: check, then open. This branch is for non-Linux tests.
+func openRegularStatus(open func(flags int) (*os.File, error)) (*os.File, error) {
 	f, err := open(os.O_RDONLY | syscall.O_NONBLOCK)
 	if err != nil {
-		return nil
+		return nil, err
 	}
-	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
+	info, err := f.Stat()
+	if err != nil {
 		f.Close()
-		return nil
+		return nil, err
 	}
-	return f
+	if !info.Mode().IsRegular() {
+		f.Close()
+		return nil, errNotRegular
+	}
+	return f, nil
 }

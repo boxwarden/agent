@@ -27,10 +27,52 @@ $ sudo boxwarden scan
 | `cve` | OS packages on the host and in running containers with published security fixes; anything in [CISA KEV](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) (exploited in the wild) is critical |
 | `ioc` | Signs of compromise: new users, SSH keys, sudo/docker group members, cron jobs, systemd units, SUID binaries and listening ports since your baseline; non-empty `/etc/ld.so.preload`; crypto miners, also renamed ones connected to a mining pool; processes posing as kernel threads; reverse shells; processes running from `/tmp`, `/dev/shm`, memory or a deleted binary; root SUID binaries in temp and home directories |
 | `integrity` | `sshd`, `sudo`, `su`, `ps`, `ls`, `ss`, `netstat`, PAM modules and other binaries rootkits replace, checked against the MD5s dpkg recorded at install |
-| `docker` | Containers that hand the host to whoever breaks into them: privileged, `SYS_ADMIN`-level capabilities, the Docker socket mounted, `/`, `/etc` or `/root` of the host mounted writable |
+| `docker` | Host-level privileges or access, running containers Docker reports unhealthy, containers in the restarting state, and recognizable Docker Hub `postgres` version tags that indicate a series past or within 90 days of its [final community release](https://www.postgresql.org/support/versioning/). Confirm the running database version before acting on a tag. |
 | `tls` | Let's Encrypt certificates (certbot, Caddy) that expired or that renewal has stopped replacing |
+| `raid` | Degraded or broken Linux md software RAID arrays, from kernel metadata |
+| `backup` | Failed or overdue daily snapshots and overdue weekly restore tests reported by your local backup job |
 
 All checks except `cve` and `integrity` work on any Linux (RHEL, AlmaLinux and Rocky included). `cve` covers Debian and Ubuntu hosts and Debian, Ubuntu and Alpine containers; `integrity` covers Debian and Ubuntu.
+
+### Backup status from your own timer
+
+To opt in, have your existing backup job publish `/etc/boxwarden/backup-status.json` after each run. Boxwarden reads the status file during its normal scan. Your timer owns backup and restore execution and credentials.
+
+```json
+{
+  "version": 1,
+  "repositories": [
+    {
+      "label": "db-daily",
+      "last_success_at": "2026-12-01T03:00:00Z",
+      "last_failure_at": "2026-12-02T03:15:00Z",
+      "last_restore_test_at": "2026-11-29T04:00:00Z"
+    }
+  ]
+}
+```
+
+- Use up to 16 unique labels such as `db-daily`. Each starts with a letter or digit and uses at most 32 ASCII letters, digits, underscores or hyphens. Keep repository URLs, paths, credentials, command lines and Restic output out of the file.
+- Store timestamps in RFC 3339, preferably UTC. Keep the latest success and failure across runs. Supply at least one of the two, and omit each timestamp until the corresponding event has happened.
+- Set `last_success_at` when a complete new snapshot exists. For Restic, a nonzero backup exit including exit `3` for an incomplete snapshot advances `last_failure_at`. An unchanged run that skips snapshot creation leaves `last_success_at` as-is. See the [Restic backup exit codes](https://restic.readthedocs.io/en/stable/040_backup.html#exit-status-codes).
+- An unsuccessful run at or after the last success raises a finding. So does a successful snapshot older than 36 hours. To track restore tests, add `last_restore_test_at` after your operator-run test verifies recovered data in a separate location. Boxwarden flags this date after 8 days.
+
+Use a root-owned status publisher. Serialize writers if several jobs update the same file, and have the hook render the entire document with a JSON encoder before publishing it. Keep the directory root-owned and the file mode `0600`. Write the temporary file in the same directory and then rename it so the scan sees a complete document. For example, a Linux hook can pass its generated JSON on stdin to this function.
+
+```sh
+publish_backup_status() (
+    set -eu
+    umask 077
+    status_dir=/etc/boxwarden
+    status_tmp=$(mktemp "$status_dir/.backup-status.XXXXXX")
+    trap 'rm -f -- "$status_tmp"' EXIT
+    trap 'exit 1' HUP INT TERM
+    cat > "$status_tmp"
+    mv -fT -- "$status_tmp" "$status_dir/backup-status.json"
+)
+```
+
+A missing or unreadable status file keeps existing backup findings open. To stop monitoring and clear them, publish `{"version":1,"repositories":[]}`. To test a populated file locally, run `sudo boxwarden scan --checks backup`.
 
 ## Install
 
@@ -151,9 +193,13 @@ Exit code is 1 if a check could not run (for example without root), 0 otherwise.
 - **Opens no ports, accepts no commands.**
 - **Keeps your secrets on the server.** The baseline stores names and hashes, not file contents.
 
-With `--push`, the report (findings and the port inventory: names, no file contents) goes to the
-Boxwarden server you enrolled with. Metrics also carry recent SSH logins (user, source IP, method,
-key fingerprint), so the cloud can alert on a login from a network that user never came from. The agent never accepts commands back.
+With `--push`, Boxwarden receives findings, port inventory and snapshots for the server change
+history. Snapshots include local TCP listeners, running Docker containers, local login accounts,
+SSH key fingerprints, and safe identifiers for sudo and cron changes. File contents, commands
+and key material stay on the host. Sudo and cron file revisions use size and modification time,
+so edits that preserve both can be missed. A source the agent cannot observe reliably is omitted
+from the snapshot. Metrics also carry recent SSH logins (user, source IP, method, key fingerprint), so
+Boxwarden can alert on a login from a new network. The agent accepts no commands from Boxwarden.
 
 Apart from that, only the `cve` check talks to the outside: it sends installed OS package names and versions
 to [OSV.dev](https://osv.dev) and downloads the CISA KEV list. Nothing else leaves the machine.
