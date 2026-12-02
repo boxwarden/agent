@@ -10,20 +10,20 @@ import (
 // the only architectures released.
 const oPath = 0x200000
 
-// openRegular resolves the path with O_PATH, which touches no device, checks that it ended at a
+// openRegularStatus resolves the path with O_PATH, which touches no device, checks that it ended at a
 // regular file, and only then opens that same inode for reading through /proc/self/fd: no race.
-func openRegular(open func(flags int) (*os.File, error)) *os.File {
+func openRegularStatus(open func(flags int) (*os.File, error)) (*os.File, error) {
 	p, err := open(oPath | syscall.O_CLOEXEC)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	defer p.Close()
-	if info, err := p.Stat(); err != nil || !info.Mode().IsRegular() {
-		return nil
-	}
-	f, err := os.OpenFile("/proc/self/fd/"+strconv.Itoa(int(p.Fd())), os.O_RDONLY|syscall.O_NOCTTY|syscall.O_NONBLOCK, 0)
+	info, err := p.Stat()
 	if err != nil {
-		return nil
+		return nil, err
 	}
-	return f
+	if !info.Mode().IsRegular() {
+		return nil, errNotRegular
+	}
+	return os.OpenFile("/proc/self/fd/"+strconv.Itoa(int(p.Fd())), os.O_RDONLY|syscall.O_NOCTTY|syscall.O_NONBLOCK, 0)
 }

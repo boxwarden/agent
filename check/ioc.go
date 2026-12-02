@@ -203,21 +203,36 @@ type socket struct{ addr, inode string }
 func listening(root string) []socket {
 	var socks []socket
 	for _, proto := range []string{"tcp", "tcp6"} {
-		for line := range strings.SplitSeq(readFile(root, "proc/net/"+proto), "\n") {
-			f := strings.Fields(line)
-			if len(f) < 4 || f[3] != "0A" {
-				continue
-			}
-			s := socket{addr: procAddr(f[1])}
-			if len(f) > 9 {
-				s.inode = f[9]
-			}
-			if s.addr != "" {
-				socks = append(socks, s)
-			}
-		}
+		parsed, _ := parseListening(readFile(root, "proc/net/"+proto))
+		socks = append(socks, parsed...)
 	}
 	return socks
+}
+
+func parseListening(text string) ([]socket, bool) {
+	var socks []socket
+	header, valid := false, true
+	for line := range strings.SplitSeq(text, "\n") {
+		fields := strings.Fields(line)
+		switch {
+		case len(fields) == 0:
+		case len(fields) >= 4 && fields[0] == "sl" && fields[1] == "local_address":
+			header = true
+		case len(fields) < 4:
+			valid = false
+		case fields[3] == "0A":
+			s := socket{addr: procAddr(fields[1])}
+			if s.addr == "" {
+				valid = false
+				continue
+			}
+			if len(fields) > 9 {
+				s.inode = fields[9]
+			}
+			socks = append(socks, s)
+		}
+	}
+	return socks, header && valid
 }
 
 // World-writable places nothing legit runs from. Homes aren't here: people run their own tools there.
@@ -306,9 +321,22 @@ func suidUnusual(root string, snap Snapshot) []finding.Finding {
 }
 
 func collectUsers(root string, users map[string]string) (homes map[string]string) {
+	homes, _ = parseUsers(readFile(root, "etc/passwd"), users)
+	return homes
+}
+
+func parseUsers(text string, users map[string]string) (homes map[string]string, complete bool) {
 	homes = map[string]string{}
-	for line := range strings.SplitSeq(readFile(root, "etc/passwd"), "\n") {
+	complete = true
+	for line := range strings.SplitSeq(text, "\n") {
 		f := strings.Split(line, ":")
+		if line != "" && line[0] != '#' && line[0] != '+' && line[0] != '-' {
+			if len(f) != 7 || f[0] == "" {
+				complete = false
+			} else if _, err := strconv.ParseUint(f[2], 10, 32); err != nil {
+				complete = false
+			}
+		}
 		if len(f) < 7 {
 			continue
 		}
@@ -317,12 +345,20 @@ func collectUsers(root string, users map[string]string) (homes map[string]string
 			users[f[0]] = "uid=" + f[2] + " shell=" + f[6]
 		}
 	}
-	return homes
+	return homes, complete && len(homes) != 0
 }
 
 func collectSudoMembers(root string, m map[string]string) {
-	for line := range strings.SplitSeq(readFile(root, "etc/group"), "\n") {
+	parseSudoMembers(readFile(root, "etc/group"), m)
+}
+
+func parseSudoMembers(text string, m map[string]string) bool {
+	complete := strings.TrimSpace(text) != ""
+	for line := range strings.SplitSeq(text, "\n") {
 		f := strings.Split(line, ":")
+		if len(f) != 4 && line != "" && line[0] != '#' && line[0] != '+' && line[0] != '-' {
+			complete = false
+		}
 		// docker group can mount / into a container, so it is root too.
 		if len(f) < 4 || f[0] != "sudo" && f[0] != "wheel" && f[0] != "admin" && f[0] != "docker" || f[3] == "" {
 			continue
@@ -331,13 +367,20 @@ func collectSudoMembers(root string, m map[string]string) {
 			m[f[0]+":"+u] = ""
 		}
 	}
+	return complete
 }
 
 func collectSSHKeys(root string, homes, keys map[string]string) (incomplete bool) {
+	return collectSSHKeysFrom(homes, keys, func(path string) (string, bool) {
+		return readFileLimit(root, path, maxSSHKeyFileBytes)
+	})
+}
+
+func collectSSHKeysFrom(homes, keys map[string]string, read func(string) (string, bool)) (incomplete bool) {
 	for _, user := range slices.Sorted(maps.Keys(homes)) {
 		for _, name := range []string{"authorized_keys", "authorized_keys2"} {
 			path := filepath.Join(homes[user], ".ssh", name)
-			text, truncated := readFileLimit(root, path, maxSSHKeyFileBytes)
+			text, truncated := read(path)
 			if truncated {
 				incomplete = true
 				// The last line can be cut in the middle of a key or option.

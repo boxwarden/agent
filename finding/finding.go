@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
@@ -38,12 +39,21 @@ func (f Finding) Fingerprint() string {
 
 // Report is what `boxwarden scan --push` sends to POST /v1/report.
 type Report struct {
-	AgentVersion  string          `json:"agent_version"`
-	Hostname      string          `json:"hostname"`
-	Checks        []string        `json:"checks"`                   // completed checks: only their findings may be resolved
-	PartialChecks []string        `json:"partial_checks,omitempty"` // findings observed with incomplete coverage
-	Findings      []Finding       `json:"findings"`
-	Ports         json.RawMessage `json:"ports,omitempty"`
+	AgentVersion        string                     `json:"agent_version"`
+	Hostname            string                     `json:"hostname"`
+	Checks              []string                   `json:"checks"`                   // completed checks: only their findings may be resolved
+	PartialChecks       []string                   `json:"partial_checks,omitempty"` // findings observed with incomplete coverage
+	Findings            []Finding                  `json:"findings"`
+	Ports               json.RawMessage            `json:"ports,omitempty"`
+	Inventory           map[string][]InventoryItem `json:"inventory,omitempty"` // absent bucket is unknown, [] was observed empty
+	InventoryCapturedAt time.Time                  `json:"inventory_captured_at,omitzero"`
+}
+
+// InventoryItem is a host object's identity, display label and optional change fingerprint.
+type InventoryItem struct {
+	ID       string `json:"id"`
+	Label    string `json:"label"`
+	Revision string `json:"revision,omitempty"`
 }
 
 // Clean makes text that came from the host (file names, process names, banners) safe to print

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"text/tabwriter"
+	"time"
 
 	"github.com/boxwarden/agent/check"
 	"github.com/boxwarden/agent/cloud"
@@ -31,7 +32,7 @@ const usage = `usage:
                            connect this server to your Boxwarden account using a token from stdin`
 
 // Check names equal finding ID prefixes ("ssh.password-auth"), so the cloud knows which findings a report covers.
-var allChecks = []string{"ssh", "auth", "files", "updates", "ioc", "integrity", "docker", "tls", "exposed", "cve"}
+var allChecks = []string{"ssh", "auth", "files", "updates", "ioc", "integrity", "docker", "tls", "exposed", "cve", "raid", "backup"}
 
 func main() {
 	if len(os.Args) < 2 {
@@ -203,6 +204,7 @@ func scan(args []string) {
 		}
 		return findings, incomplete || slices.ContainsFunc(ports, check.Port.ProbeIncomplete)
 	})
+	var dockerIncomplete, raidIncomplete, backupConfigured, backupIncomplete bool
 	run := map[string]func() ([]finding.Finding, error){
 		"ssh":       check.SSHD,
 		"auth":      check.Auth,
@@ -210,14 +212,34 @@ func scan(args []string) {
 		"updates":   check.Updates,
 		"ioc":       check.IOC,
 		"integrity": check.Integrity,
-		"docker":    check.Docker,
-		"tls":       check.TLS,
-		"exposed":   func() ([]finding.Finding, error) { fs, _ := exposure(); return fs, nil },
-		"cve":       check.CVE,
+		"docker": func() ([]finding.Finding, error) {
+			findings, incomplete := check.DockerWithCoverage()
+			dockerIncomplete = incomplete
+			return findings, nil
+		},
+		"tls":     check.TLS,
+		"exposed": func() ([]finding.Finding, error) { fs, _ := exposure(); return fs, nil },
+		"cve":     check.CVE,
+		"raid": func() ([]finding.Finding, error) {
+			findings, incomplete := check.RAID()
+			raidIncomplete = incomplete
+			return findings, nil
+		},
+		"backup": func() ([]finding.Finding, error) {
+			findings, configured, incomplete := check.BackupStatus()
+			backupConfigured, backupIncomplete = configured, incomplete
+			return findings, nil
+		},
 	}
 
 	report := finding.Report{AgentVersion: version, Findings: []finding.Finding{}}
 	report.Hostname, _ = os.Hostname()
+	if *push && slices.Contains(selected, "ioc") {
+		capturedAt := time.Now().UTC()
+		if report.Inventory = check.HostInventory(); len(report.Inventory) != 0 {
+			report.InventoryCapturedAt = capturedAt
+		}
+	}
 	failed := false
 	for _, name := range selected {
 		fs, err := run[name]()
@@ -230,9 +252,25 @@ func scan(args []string) {
 		if name == "exposed" {
 			_, partial = exposure()
 		}
+		if name == "docker" {
+			partial = dockerIncomplete
+		}
 		if name == "ioc" && slices.ContainsFunc(fs, func(f finding.Finding) bool { return f.ID == check.IOCSSHKeysIncomplete }) {
 			fmt.Fprintln(os.Stderr, "warning: SSH authorized key coverage is incomplete")
 			partial = true
+		}
+		if name == "raid" && raidIncomplete {
+			fmt.Fprintln(os.Stderr, "warning: software RAID health coverage is incomplete")
+			partial = true
+		}
+		if name == "backup" {
+			if !backupConfigured {
+				continue
+			}
+			if backupIncomplete {
+				fmt.Fprintln(os.Stderr, "warning: local backup status is unreadable or invalid")
+				partial = true
+			}
 		}
 		if partial {
 			report.PartialChecks = append(report.PartialChecks, name)
@@ -260,6 +298,9 @@ func scan(args []string) {
 
 	if *push {
 		report.Ports, _ = json.Marshal(inventory())
+		if dropOversizedInventory(&report) {
+			fmt.Fprintln(os.Stderr, "warning: host inventory omitted to fit the report size limit")
+		}
 		if err := cloud.Push(report); err != nil {
 			fmt.Fprintln(os.Stderr, "push:", err)
 			failed = true
@@ -268,6 +309,19 @@ func scan(args []string) {
 	if failed {
 		os.Exit(1)
 	}
+}
+
+func dropOversizedInventory(report *finding.Report) bool {
+	if len(report.Inventory) == 0 {
+		return false
+	}
+	const maxReportBytes = 2 << 20 // POST /v1/report
+	if body, _ := json.Marshal(report); len(body) <= maxReportBytes {
+		return false
+	}
+	report.Inventory = nil
+	report.InventoryCapturedAt = time.Time{}
+	return true
 }
 
 func rank(f finding.Finding) int {

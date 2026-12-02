@@ -3,12 +3,17 @@ package check
 import (
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/boxwarden/agent/finding"
 )
 
-// containerInspect is the part of GET /containers/{id}/json that says how much of the host a container gets.
+// containerInspect keeps only security and health metadata from GET /containers/{id}/json.
 type containerInspect struct {
+	State struct {
+		Status string
+		Health struct{ Status string }
+	}
 	HostConfig struct {
 		Privileged bool
 		CapAdd     []string
@@ -23,20 +28,39 @@ type containerInspect struct {
 // Host paths a container must not write: whoever controls them controls the host.
 var hostPaths = []string{"/", "/etc", "/root", "/boot", "/usr", "/bin", "/sbin", "/lib", "/var/lib/docker", "/run", "/var/run", "/proc", "/sys"}
 
-// Docker finds containers that hand the host to whoever breaks into the app inside them.
+// Docker finds container risks.
 func Docker() ([]finding.Finding, error) {
+	fs, _ := DockerWithCoverage()
+	return fs, nil
+}
+
+// DockerWithCoverage also reports an incomplete list or inspection.
+func DockerWithCoverage() ([]finding.Finding, bool) {
+	return dockerFindings(dockerGet, time.Now())
+}
+
+func dockerFindings(get func(string, any) error, now time.Time) ([]finding.Finding, bool) {
 	var list []dockerContainer
-	if dockerGet("/containers/json", &list) != nil {
-		return nil, nil // no Docker on this host
+	if get("/containers/json", &list) != nil || list == nil {
+		return nil, true
 	}
 	var fs []finding.Finding
+	partial := false
+	seenLifecycle := make(map[string]bool)
 	for _, c := range list {
-		var in containerInspect
-		if dockerGet("/containers/"+c.ID+"/json", &in) == nil {
-			fs = append(fs, containerRisks(c, in)...)
+		if alert, ok := postgresLifecycleFinding(c, now); ok && !seenLifecycle[alert.Key] {
+			fs = append(fs, alert)
+			seenLifecycle[alert.Key] = true
 		}
+		var in *containerInspect
+		if get("/containers/"+c.ID+"/json", &in) != nil || in == nil {
+			partial = true
+			continue
+		}
+		partial = partial || in.State.Status == ""
+		fs = append(fs, containerRisks(c, *in)...)
 	}
-	return fs, nil
+	return fs, partial
 }
 
 func containerRisks(c dockerContainer, in containerInspect) []finding.Finding {
@@ -51,7 +75,21 @@ func containerRisks(c dockerContainer, in containerInspect) []finding.Finding {
 	}
 	var fs []finding.Finding
 	add := func(id string, sev finding.Severity, title, detail, fix string) {
-		fs = append(fs, finding.Finding{ID: "docker." + id, Severity: sev, Title: title + ": " + name, Detail: detail, Fix: fix, Key: "docker." + id + "|" + name})
+		fs = append(fs, dockerFinding(id, name, name, sev, title, detail, fix))
+	}
+	label := name
+	if len(c.Names) > 0 {
+		label = strings.TrimPrefix(c.Names[0], "/")
+	}
+	switch {
+	case in.State.Status == "restarting":
+		fs = append(fs, dockerFinding("restarting", c.ID, label, finding.High, "Container is restarting",
+			"Docker reports that the container is restarting under its restart policy.",
+			"Review the container's local startup logs and restart policy, and check why its process exited."))
+	case in.State.Status == "running" && in.State.Health.Status == "unhealthy":
+		fs = append(fs, dockerFinding("unhealthy", c.ID, label, finding.Medium, "Container healthcheck is failing",
+			"Docker marked the running container unhealthy after the configured consecutive healthcheck failures.",
+			"Review Docker's local healthcheck output and verify the probe and application dependencies."))
 	}
 
 	caps := slices.DeleteFunc(slices.Clone(in.HostConfig.CapAdd), func(c string) bool {
@@ -89,4 +127,9 @@ func containerRisks(c dockerContainer, in containerInspect) []finding.Finding {
 		}
 	}
 	return fs
+}
+
+func dockerFinding(id, key, label string, severity finding.Severity, title, detail, fix string) finding.Finding {
+	id = "docker." + id
+	return finding.Finding{ID: id, Severity: severity, Title: title + ": " + label, Detail: detail, Fix: fix, Key: id + "|" + key}
 }
